@@ -7,9 +7,18 @@ automatic column widths. That is all the report needs.
 import math
 import re
 import zipfile
-from xml.sax.saxutils import escape
 
 _ILLEGAL_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
+
+
+def escape(text, extra=None):
+    """Escape &, < and > (and any characters in `extra`) for use in XML text or attributes."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for old, new in (extra or {}).items():
+        text = text.replace(old, new)
+    return text
+
+
 _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]")
 
 

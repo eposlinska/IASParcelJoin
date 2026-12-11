@@ -5,15 +5,28 @@ import math
 import os
 import re
 import tempfile
-import xml.etree.ElementTree as ET
+import time
 from collections import Counter
 from urllib.parse import urlencode
 
 from qgis.PyQt import uic
-from qgis.PyQt.QtCore import Qt, QUrl, QVariant
+from qgis.PyQt.QtCore import Qt, QUrl
+try:
+    from qgis.PyQt.QtCore import QVariant
+except ImportError:   # Qt6 builds (QGIS 4) have no QVariant
+    QVariant = None
+try:
+    from qgis.PyQt.QtCore import QMetaType
+except ImportError:   # very old Qt bindings
+    QMetaType = None
 from qgis.PyQt.QtNetwork import QNetworkRequest
 from qgis.PyQt.QtGui import QIcon
-from qgis.PyQt.QtWidgets import QAction, QFileDialog, QProgressDialog
+from qgis.PyQt.QtXml import QDomDocument
+from qgis.PyQt.QtWidgets import QFileDialog, QProgressDialog
+try:
+    from qgis.PyQt.QtGui import QAction      # Qt6 / QGIS 4
+except ImportError:
+    from qgis.PyQt.QtWidgets import QAction  # Qt5
 from qgis.core import (
     NULL,
     Qgis,
@@ -50,6 +63,7 @@ WFS_URL = "https://inwazyjne.gdos.gov.pl/geoserver/wfs"
 WFS_PREFIX = "ias"  # layer type name = f"{WFS_PREFIX}:gatunek{layer_number}"
 
 # Only objects that have a value in ALL of these fields are kept.
+IAS_ATTEMPTS = 4   # tries per request when the server's protection page appears
 REQUIRED_FIELDS = ("nrrej",)
 
 # Ask the server only for objects inside the selected area's bounding box (much faster than the
@@ -137,6 +151,37 @@ class _Canceled(Exception):
     """The user pressed Cancel in the progress dialog."""
 
 
+def _text_field(name):
+    """A text attribute field. QGIS 3.38+ wants QMetaType, older versions want QVariant."""
+    if QMetaType is not None and (QVariant is None or Qgis.QGIS_VERSION_INT >= 33800):
+        return QgsField(name, QMetaType.Type.QString)
+    return QgsField(name, QVariant.String)
+
+
+def _feature_type_names(content):
+    """Names of the feature types in a WFS GetCapabilities answer (None if it is not XML).
+
+    Parsed with Qt's QDomDocument, which does not load external entities or files."""
+    doc = QDomDocument()
+    result = doc.setContent(content)
+    ok = result[0] if isinstance(result, tuple) else result
+    if not ok:
+        return None
+    names = []
+    nodes = doc.elementsByTagName("*")
+    for i in range(nodes.count()):
+        el = nodes.at(i).toElement()
+        if el.tagName().split(":")[-1] != "FeatureType":
+            continue
+        child = el.firstChildElement()
+        while not child.isNull():
+            if child.tagName().split(":")[-1] == "Name" and child.text().strip():
+                names.append(child.text().strip())
+                break
+            child = child.nextSiblingElement()
+    return names
+
+
 def _is_missing(value):
     """True for None, SQL NULL and empty/blank strings."""
     if value is None or value == NULL:
@@ -149,7 +194,7 @@ def _plain(value):
     if _is_missing(value):
         return ""
     if hasattr(value, "toString"):      # QDate / QDateTime
-        return value.toString(Qt.ISODate)
+        return value.toString(Qt.DateFormat.ISODate)
     return value
 
 
@@ -318,7 +363,7 @@ class IASParcelJoin:
         # Load the county list on first open (not at QGIS start-up, which would need network).
         if self.dialog.countyBox.count() == 0:
             self._fill_counties()
-        self.dialog.exec_()
+        self.dialog.exec()
 
     def _fill_parcel_layers(self):
         """Polygon layers of the current project that can serve as the parcel source."""
@@ -329,7 +374,7 @@ class IASParcelJoin:
         box.addItem("(pobierz z EGiB)", None)
         for layer in QgsProject.instance().mapLayers().values():
             if (isinstance(layer, QgsVectorLayer) and layer.isValid()
-                    and layer.geometryType() == QgsWkbTypes.PolygonGeometry):
+                    and layer.geometryType() == Qgis.GeometryType.Polygon):
                 box.addItem(layer.name(), layer.id())
         i = box.findData(previous)
         box.setCurrentIndex(max(i, 0))
@@ -351,13 +396,13 @@ class IASParcelJoin:
     # small helpers
     # ------------------------------------------------------------------
     def _warn(self, text):
-        self._log(text, Qgis.Critical)
+        self._log(text, Qgis.MessageLevel.Critical)
         if self._errors is not None:          # report run: collect, summarise at the end
             self._errors.append(text)
             return
-        self.iface.messageBar().pushMessage("Błąd", text, level=Qgis.Critical)
+        self.iface.messageBar().pushMessage("Błąd", text, level=Qgis.MessageLevel.Critical)
 
-    def _log(self, text, level=Qgis.Info):
+    def _log(self, text, level=Qgis.MessageLevel.Info):
         QgsMessageLog.logMessage(text, LOG_TAG, level)
 
     def _fill_species(self, *_args):
@@ -388,7 +433,7 @@ class IASParcelJoin:
             with open(os.path.join(self.plugin_dir, filename), "w", encoding="utf-8") as fh:
                 json.dump(data, fh, ensure_ascii=False)
         except OSError as exc:
-            self._log(f"Could not save cache {filename}: {exc}", Qgis.Warning)
+            self._log(f"Could not save cache {filename}: {exc}", Qgis.MessageLevel.Warning)
 
     def _wfs_layer(self, url, typename, label, srs=CRS_PL):
         uri = (f"pagingEnabled='default' preferCoordinatesForWfsT11='false' "
@@ -400,20 +445,13 @@ class IASParcelJoin:
     def _list_feature_types(self, url):
         full = f"{url}?{urlencode({'service': 'WFS', 'request': 'GetCapabilities'})}"
         request = QgsBlockingNetworkRequest()
-        if request.get(QNetworkRequest(QUrl(full))) != QgsBlockingNetworkRequest.NoError:
-            self._log(f"GetCapabilities failed: {request.errorMessage()}", Qgis.Warning)
+        if request.get(QNetworkRequest(QUrl(full))) != QgsBlockingNetworkRequest.ErrorCode.NoError:
+            self._log(f"GetCapabilities failed: {request.errorMessage()}", Qgis.MessageLevel.Warning)
             return []
-        try:
-            root = ET.fromstring(bytes(request.reply().content()))
-        except ET.ParseError as exc:
-            self._log(f"GetCapabilities is not valid XML: {exc}", Qgis.Warning)
+        names = _feature_type_names(bytes(request.reply().content()))
+        if names is None:
+            self._log("GetCapabilities is not valid XML", Qgis.MessageLevel.Warning)
             return []
-        names = []
-        for el in root.iter():
-            if el.tag.split("}")[-1] == "FeatureType":
-                for child in el:
-                    if child.tag.split("}")[-1] == "Name" and child.text:
-                        names.append(child.text.strip())
         return names
 
     def _prg_typename(self, kind):
@@ -467,7 +505,7 @@ class IASParcelJoin:
         Counties: prefix = 2-digit voivodeship code. Communes: prefix = 4-digit county code.
         Geometries are not requested, so this is quick.
         """
-        QgsApplication.setOverrideCursor(Qt.WaitCursor)
+        QgsApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             found = self._prg_layer(kind)
             if found is None:
@@ -476,7 +514,7 @@ class IASParcelJoin:
 
             # Server-side filter by TERYT prefix, so only the needed units are transferred.
             layer.setSubsetString(f"\"{code_f}\" LIKE '{prefix}%'")
-            request = QgsFeatureRequest().setFlags(QgsFeatureRequest.NoGeometry)
+            request = QgsFeatureRequest().setFlags((Qgis.FeatureRequestFlag.NoGeometry if hasattr(Qgis, "FeatureRequestFlag") else QgsFeatureRequest.NoGeometry))
             rows = {}
             for f in layer.getFeatures(request):
                 code = str(f[code_f]).strip()
@@ -530,7 +568,7 @@ class IASParcelJoin:
         raw_names = {code: name for code, name in communes}
         for code, label in _label_communes([(c, n) for c, n in communes]):
             box.addItem(label, code)
-            box.setItemData(box.count() - 1, raw_names[code], Qt.UserRole + 1)  # name without type suffix
+            box.setItemData(box.count() - 1, raw_names[code], Qt.ItemDataRole.UserRole + 1)  # name without type suffix
 
     def _boundary_geometry(self, kind, code):
         """Boundary of one county/commune as a QgsGeometry in EPSG:2180 (or None)."""
@@ -632,14 +670,27 @@ class IASParcelJoin:
         self._log(f"GET {url}")
 
         # QgsBlockingNetworkRequest uses QGIS network settings (proxy, auth, timeout).
-        request = QgsBlockingNetworkRequest()
-        err = request.get(QNetworkRequest(QUrl(url)))
-        if err != QgsBlockingNetworkRequest.NoError:
-            self._warn(f"Nie udało się pobrać danych WFS: {request.errorMessage()}")
+        # The GDOŚ server sits behind a bot-protection filter that now and then answers with an
+        # HTML "Incapsula" page instead of data; a repeated request normally goes through.
+        raw = b""
+        for attempt in range(1, IAS_ATTEMPTS + 1):
+            request = QgsBlockingNetworkRequest()
+            err = request.get(QNetworkRequest(QUrl(url)))
+            if err != QgsBlockingNetworkRequest.ErrorCode.NoError:
+                self._warn(f"Nie udało się pobrać danych WFS: {request.errorMessage()}")
+                return None
+            raw = bytes(request.reply().content())
+            self._log(f"Response head: {raw[:300]!r}")
+            if b"_Incapsula_Resource" not in raw[:2000]:
+                break
+            self._log(f"Server protection page instead of data (attempt {attempt}/{IAS_ATTEMPTS})",
+                      Qgis.MessageLevel.Warning)
+            if attempt < IAS_ATTEMPTS:
+                time.sleep(3 * attempt)
+        else:
+            self._warn("Serwer GDOŚ chwilowo zablokował zapytanie (ochrona przed botami). "
+                       "Spróbuj ponownie za kilka minut.")
             return None
-
-        raw = bytes(request.reply().content())
-        self._log(f"Response head: {raw[:300]!r}")
 
         # GeoServer returns HTTP 200 with an XML ServiceException for a bad typename.
         if not raw.lstrip().startswith(b"{"):
@@ -712,7 +763,7 @@ class IASParcelJoin:
                 types_seen[wkb_name] += 1
 
                 gtype = QgsWkbTypes.geometryType(g.wkbType())
-                if gtype not in (QgsWkbTypes.PointGeometry, QgsWkbTypes.PolygonGeometry):
+                if gtype not in (Qgis.GeometryType.Point, Qgis.GeometryType.Polygon):
                     skipped[f"geometria {wkb_name}"] += 1
                     continue
 
@@ -730,7 +781,7 @@ class IASParcelJoin:
                     skipped["poza obszarem"] += 1
                     continue
 
-                objects.append((g, f.attributes(), gtype == QgsWkbTypes.PointGeometry))
+                objects.append((g, f.attributes(), gtype == Qgis.GeometryType.Point))
 
             result.update(status="ok", fields=src_fields, objects=objects, total=total,
                           skipped=skipped, types=types_seen)
@@ -739,8 +790,8 @@ class IASParcelJoin:
             del src
             try:
                 os.remove(path)
-            except OSError:
-                pass
+            except OSError as exc:
+                self._log(f"Temporary file left in place (still open on Windows): {path} ({exc})")
 
     def _make_memory_layer(self, geom_name, crs, label, fields):
         layer = QgsVectorLayer(f"{geom_name}?crs={crs.authid()}", label, "memory")
@@ -755,7 +806,7 @@ class IASParcelJoin:
         county_code = d.countyBox.currentData()
         county_name = d.countyBox.currentText()
         commune_code = d.communeBox.currentData()        # None = whole county
-        commune_name = (d.communeBox.currentData(Qt.UserRole + 1) or d.communeBox.currentText()) if commune_code else ""
+        commune_name = (d.communeBox.currentData(Qt.ItemDataRole.UserRole + 1) or d.communeBox.currentText()) if commune_code else ""
         if number is None:
             self._warn("Nie wybrano gatunku.")
             return
@@ -763,7 +814,7 @@ class IASParcelJoin:
             self._warn("Nie wybrano powiatu (lista powiatów jest pusta, patrz Log Messages).")
             return
 
-        QgsApplication.setOverrideCursor(Qt.WaitCursor)
+        QgsApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             self._download_and_load(selected, f"{WFS_PREFIX}:gatunek{number}",
                                     county_code, county_name, commune_code, commune_name)
@@ -787,7 +838,7 @@ class IASParcelJoin:
         if res["status"] == "empty":
             self.iface.messageBar().pushMessage(
                 "Uwaga", f"{selected}: serwer nie zwrócił żadnych obiektów dla tego obszaru. "
-                "Szczegóły w Log Messages.", level=Qgis.Warning)
+                "Szczegóły w Log Messages.", level=Qgis.MessageLevel.Warning)
         if res["status"] != "ok":
             return
         total, skipped, types_seen = res["total"], res["skipped"], res["types"]
@@ -795,11 +846,11 @@ class IASParcelJoin:
         # IAS fields + the county / commune the object was matched to
         # (gmina_* stay empty when the whole county was selected)
         fields = res["fields"].toList() + [
-            QgsField("powiat_nazwa", QVariant.String),
-            QgsField("powiat_kod", QVariant.String),
-            QgsField("gmina_nazwa", QVariant.String),
-            QgsField("gmina_kod", QVariant.String),
-            QgsField("gmina_inne", QVariant.String),   # other communes an object on a border also touches
+            _text_field("powiat_nazwa"),
+            _text_field("powiat_kod"),
+            _text_field("gmina_nazwa"),
+            _text_field("gmina_kod"),
+            _text_field("gmina_inne"),   # other communes an object on a border also touches
         ]
         label = f"{selected} - {area_name}"
         pts = self._make_memory_layer("MultiPoint", target_crs, f"IAS punkty - {label}", fields)
@@ -811,7 +862,7 @@ class IASParcelJoin:
         if not commune_code:
             communes = self._prepared_communes(county_code)
             if not communes:
-                self._log("No commune boundaries available: the gmina_* fields stay empty.", Qgis.Warning)
+                self._log("No commune boundaries available: the gmina_* fields stay empty.", Qgis.MessageLevel.Warning)
 
         pt_feats, poly_feats = [], []
         crossing = 0   # objects lying on a commune border
@@ -844,7 +895,7 @@ class IASParcelJoin:
             reason = skipped_txt or "serwer zwrócił 0 obiektów dla tego obszaru"
             self.iface.messageBar().pushMessage(
                 "Uwaga", f"{selected}, {area_name}: brak kompletnych obiektów ({reason}).",
-                level=Qgis.Warning)
+                level=Qgis.MessageLevel.Warning)
             return
 
         for layer in (pts, polys):
@@ -854,7 +905,7 @@ class IASParcelJoin:
         border_txt = f"; na granicy gmin: {crossing}" if crossing else ""
         msg = (f"{area_name}: {len(pt_feats)} punktów, {len(poly_feats)} poligonów "
                f"(pobrano {total}" + (f"; pominięto - {skipped_txt}" if skipped_txt else "") + border_txt + ")")
-        self.iface.messageBar().pushMessage("Sukces", msg, level=Qgis.Success)
+        self.iface.messageBar().pushMessage("Sukces", msg, level=Qgis.MessageLevel.Success)
         self._log(msg)
 
     # ------------------------------------------------------------------
@@ -870,7 +921,7 @@ class IASParcelJoin:
         if not species:
             self._warn("Lista gatunków jest pusta (zmień Kategorię / Status).")
             return
-        commune_name = d.communeBox.currentData(Qt.UserRole + 1) or d.communeBox.currentText()
+        commune_name = d.communeBox.currentData(Qt.ItemDataRole.UserRole + 1) or d.communeBox.currentText()
         county_name = d.countyBox.currentText()
 
         settings = QgsSettings()
@@ -887,7 +938,7 @@ class IASParcelJoin:
 
         progress = QProgressDialog("Przygotowanie...", "Anuluj", 0, len(species), d)
         progress.setWindowTitle("Raport IGO")
-        progress.setWindowModality(Qt.WindowModal)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -896,7 +947,7 @@ class IASParcelJoin:
         try:
             self._build_report(path, species, commune_code, commune_name, county_name, progress)
         except _Canceled:
-            self.iface.messageBar().pushMessage("Raport", "Anulowano.", level=Qgis.Info)
+            self.iface.messageBar().pushMessage("Raport", "Anulowano.", level=Qgis.MessageLevel.Info)
         except OSError as exc:
             self._warn(f"Nie udało się zapisać pliku: {exc}")
         finally:
@@ -905,7 +956,7 @@ class IASParcelJoin:
             if errors:
                 self.iface.messageBar().pushMessage(
                     "Uwaga", f"Podczas raportu wystąpiło błędów: {len(errors)} (pierwszy: {errors[0]}). "
-                    "Szczegóły w Log Messages.", level=Qgis.Warning)
+                    "Szczegóły w Log Messages.", level=Qgis.MessageLevel.Warning)
 
     @staticmethod
     def _check_canceled(progress):
@@ -959,7 +1010,7 @@ class IASParcelJoin:
                f"{len(rows)} wierszy)")
         if parcels is None and objects:
             msg += ". UWAGA: nie pobrano działek z EGiB"
-        self.iface.messageBar().pushMessage("Sukces", msg, level=Qgis.Success)
+        self.iface.messageBar().pushMessage("Sukces", msg, level=Qgis.MessageLevel.Success)
         self._log(msg)
 
     def _open_parcel_layer(self, layer_id=None):
@@ -1020,7 +1071,7 @@ class IASParcelJoin:
             if result[1]:
                 self._log(f"Parcels downloaded with ID filter '{prefix}%': {len(result[1])}")
                 return result
-            self._log("ID filter returned no parcels; repeating without the filter", Qgis.Warning)
+            self._log("ID filter returned no parcels; repeating without the filter", Qgis.MessageLevel.Warning)
             layer.setSubsetString("")
         return self._download_parcels(layer, cols, cells, to_layer, progress)
 
@@ -1036,8 +1087,10 @@ class IASParcelJoin:
         for f in layer.getFeatures(QgsFeatureRequest().setFilterRect(rect).setLimit(1)):
             sample = str(f[cols["id"]]).strip()
             self._log(f"Sample parcel ID: {sample!r} (commune {commune_code})")
-            head = sample.split(".")[0]
-            return head if head.startswith(commune_code[:6]) else ""
+            # Keep only "160204_": a mixed urban-rural commune has several cadastral units
+            # (160204_4 = town, 160204_5 = countryside) that share the 6-digit commune code.
+            head = sample.split("_")[0]
+            return f"{head}_" if head == commune_code[:6] else ""
         return ""
 
     def _download_parcels(self, layer, cols, cells, to_layer, progress):

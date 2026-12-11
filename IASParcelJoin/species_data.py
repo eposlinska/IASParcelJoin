@@ -87,7 +87,7 @@ STATUS = {
     96: 'widespread',  # Procyon lotor - named (Union list)
     101: 'widespread',  # Perccottus glenii - named (Union list)
     102: 'widespread',  # Asclepias syriaca - named (Union list)
-    69: 'widespread',  #Neovison vison - named (Union list)
+    # 69: no group known - Neovison vison (no source)
     111: 'eradication',  # Corvus splendens - INFERRED (Union list, not named as widely spread)
     115: 'eradication',  # Chelydra serpentina - named (Polish list)
     116: 'eradication',  # Chrysemys picta - named (Polish list)
