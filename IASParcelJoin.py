@@ -151,6 +151,12 @@ class _Canceled(Exception):
     """The user pressed Cancel in the progress dialog."""
 
 
+try:
+    _NO_GEOMETRY = Qgis.FeatureRequestFlag.NoGeometry     # QGIS 3.36+ and 4.x
+except AttributeError:
+    _NO_GEOMETRY = QgsFeatureRequest.Flag.NoGeometry      # QGIS 3.34
+
+
 def _text_field(name):
     """A text attribute field. QGIS 3.38+ wants QMetaType, older versions want QVariant."""
     if QMetaType is not None and (QVariant is None or Qgis.QGIS_VERSION_INT >= 33800):
@@ -514,7 +520,7 @@ class IASParcelJoin:
 
             # Server-side filter by TERYT prefix, so only the needed units are transferred.
             layer.setSubsetString(f"\"{code_f}\" LIKE '{prefix}%'")
-            request = QgsFeatureRequest().setFlags((Qgis.FeatureRequestFlag.NoGeometry if hasattr(Qgis, "FeatureRequestFlag") else QgsFeatureRequest.NoGeometry))
+            request = QgsFeatureRequest().setFlags(_NO_GEOMETRY)
             rows = {}
             for f in layer.getFeatures(request):
                 code = str(f[code_f]).strip()

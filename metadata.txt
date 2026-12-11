@@ -7,7 +7,7 @@ about=Downloads occurrence layers of invasive alien species of Union and nationa
  
  Wtyczka umożliwia szybkie pobranie warstw przestrzennych (GDOŚ WFS - inwazyjne.gdos.gov.pl) interesujących nas IGO stwarzających zagrożenie dla Unii i stwarzających zagrożenie dla Polski w wybranej lokalizacji (do poziomu gminy - dane z GUGiK PRG). Pobrane warstwy zawierają numery rejestracyjne oraz inne dane wykorzystywane w Centralnym Rejestrze Danych o IGO.
  Wtyczka umożliwia również pobranie raportu dla gmin (.xlsx lub .csv), w którym zostaje stworzona lista wszystkich działek wraz z WKT, na których stwierdzono IGO stwarzające zagrożenie dla Unii lub stwarzające zagrożenie dla Polski. W raporcie jest dostępny numer rejestracyjny oraz pozostałe informacje zawarte w Centralnym Rejestrze Danych o IGO.
-version=1.0.3
+version=1.0.4
 author=Eva Poslinska
 email=xanaphia90@gmail.com
 repository=https://github.com/eposlinska/IASParcelJoin
